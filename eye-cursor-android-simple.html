@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<title>かんたん アイトラッキング（Android）</title>
+<style>
+  :root { --accent:#3aa3ff; --ok:#16c784; --warn:#f59e0b; --bad:#ef4444; }
+  html,body{margin:0;height:100%;background:#0b0f14;color:#e5eef7;font-family:system-ui,Roboto,"Noto Sans JP",sans-serif}
+  body{ -webkit-tap-highlight-color: transparent; }
+  header{padding:12px 16px;background:#0e141c;border-bottom:1px solid #1d2633;font-weight:700}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #1d2633}
+  button,select{background:#111827;color:#e5eef7;border:1px solid #223047;padding:10px 12px;border-radius:10px;font-weight:600}
+  button:disabled{opacity:.55}
+  #app{position:relative;height:100%;overflow:hidden}
+  #view{position:relative;width:100%;height:calc(100% - 110px);touch-action: manipulation;}
+  #video{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none}
+  #preview{position:absolute;left:8px;bottom:8px;width:160px;height:120px;background:#000;border:1px solid #1d2633;border-radius:6px;object-fit:cover;display:none;z-index:5}
+  #cursor{position:absolute;width:32px;height:32px;border-radius:50%;border:2px solid var(--accent);
+          box-shadow:0 0 0 2px rgba(58,163,255,.2),0 0 16px rgba(58,163,255,.4);
+          transform:translate(-50%,-50%);left:50%;top:50%;pointer-events:none;z-index:10}
+  #calibPoint{position:absolute;width:16px;height:16px;border-radius:50%;background:#fff;border:3px solid var(--accent);
+              transform:translate(-50%,-50%);display:none;z-index:15}
+  #targets{position:absolute;inset:0;display:grid;place-items:center; /* pointer-events: none; ←削除 */
+           z-index:20}
+  .tgt{pointer-events:auto;padding:14px 18px;border-radius:12px;background:#132034;border:1px solid #1d2c45;font-weight:700;touch-action: manipulation;}
+  /* トースト（上部固定） */
+  #toast{position:fixed;left:env(safe-area-inset-left, 8px);right:env(safe-area-inset-right, 8px);
+         top:calc(env(safe-area-inset-top, 0px) + 8px);
+         background:#0e141c;border:1px solid #1d2633;border-radius:10px;padding:10px 12px;font-size:14px;z-index:9999}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .bad{color:var(--bad)} .muted{opacity:.85}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>かんたん アイトラッキング（Android）</header>
+  <div class="bar">
+    <button id="btnStart">はじめる</button>
+    <button id="btnStop" disabled>とめる</button>
+    <button id="btnCalib" disabled>もういちど ならす</button>
+    <label>クリック：
+      <select id="clickMode">
+        <option value="dwell">とまる(0.7秒)</option>
+        <option value="lwink">左ウィンク</option>
+        <option value="rwink">右ウィンク</option>
+        <option value="dbl">ダブルまばたき</option>
+      </select>
+    </label>
+    <label>カメラみる：
+      <select id="camSel"><option value="">自動</option></select>
+    </label>
+    <label><input type="checkbox" id="ckPreview"> プレビューを表示</label>
+  </div>
+
+  <div id="view">
+    <video id="video" playsinline muted></video>
+    <video id="preview" autoplay playsinline muted></video>
+    <div id="cursor" aria-hidden="true"></div>
+    <div id="calibPoint"></div>
+
+    <div id="targets">
+      <button class="tgt" id="t1">おす</button>
+      <button class="tgt" id="t2" style="position:absolute; left:20px; top:20px;">左上</button>
+      <button class="tgt" id="t3" style="position:absolute; right:20px; top:20px;">右上</button>
+      <button class="tgt" id="t4" style="position:absolute; left:20px; bottom:20px;">左下</button>
+      <button class="tgt" id="t5" style="position:absolute; right:20px; bottom:20px;">右下</button>
+    </div>
+  </div>
+
+  <div id="toast" aria-live="polite" class="muted">「はじめる」をおしてください。</div>
+</div>
+
+<!-- ライブラリ -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.15.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/face_mesh.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-landmarks-detection@1.0.3/dist/face-landmarks-detection.min.js"></script>
+
+<script>
+(function(){
+  // ===== DOM
+  const video = document.getElementById('video');
+  const preview = document.getElementById('preview');
+  const view = document.getElementById('view');
+  const cursor = document.getElementById('cursor');
+  const toast = document.getElementById('toast');
+  const btnStart = document.getElementById('btnStart');
+  const btnStop = document.getElementById('btnStop');
+  const btnCalib = document.getElementById('btnCalib');
+  const camSel = document.getElementById('camSel');
+  const ckPreview = document.getElementById('ckPreview');
+  const clickModeSel = document.getElementById('clickMode');
+  const calibPoint = document.getElementById('calibPoint');
+  const targets = [...document.querySelectorAll('.tgt')];
+
+  // ===== State
+  let running=false, rafId=0, stream=null, model=null;
+  let deviceList=[];
+  let W=0, H=0;
+  let emaGaze={x:0.5,y:0.5}, alpha=0.25;
+  let calibData=[], calibAffine=null;
+  let dwellStart=0, lastBlinkTime=0, blinkCount=0;
+  let currentClickMode=clickModeSel.value;
+
+  // ===== Helper
+  function say(msg, cls){ toast.className = cls||'muted'; toast.textContent = msg; }
+  function isSecure(){ return window.isSecureContext === true; } // ← 修正！
+
+  // ミニテスト：HTTPS/localhost で true、ターゲットがタッチ可能
+  function assert(name, cond){ (cond?console.log:console.error)((cond?'✅ ':'❌ ')+name); }
+  function runMiniTests(){
+    assert('SecureContext?', isSecure());
+    const btn = document.getElementById('t1');
+    assert('ターゲット要素は有効？', !!btn && getComputedStyle(btn).pointerEvents!=='none');
+  }
+
+  // 画面サイズ（ResizeObserverは使わない）
+  function measureView(){
+    const r=view.getBoundingClientRect();
+    W=r.width; H=r.height;
+  }
+  window.addEventListener('resize', ()=>measureView(), {passive:true});
+  window.addEventListener('orientationchange', ()=>setTimeout(measureView,300), {passive:true});
+  measureView();
+
+  // カメラ
+  async function listDevices(){
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    return devs.filter(d=>d.kind==='videoinput');
+  }
+  async function startCamera(deviceId){
+    if (!navigator.mediaDevices?.getUserMedia){
+      throw new Error('このブラウザはカメラに対応していません');
+    }
+    const constraints = { audio:false, video: deviceId ? {deviceId:{exact:deviceId}} : {facingMode:'user'} };
+    video.muted = true; preview.muted = true;
+    return await navigator.mediaDevices.getUserMedia(constraints);
+  }
+  async function startCameraWithFallback(){
+    try{
+      return await startCamera(null);
+    }catch(e1){
+      let tmp;
+      try{
+        tmp = await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+      }catch(e2){
+        throw e1;
+      }finally{
+        if (tmp) tmp.getTracks().forEach(t=>t.stop());
+      }
+      deviceList = await listDevices();
+      const front = deviceList.find(d => /front|user|内側|インカメ/i.test(d.label));
+      if (!front){ throw new Error('前面カメラが見つかりません。権限を確認してください。'); }
+      return await startCamera(front.deviceId);
+    }
+  }
+
+  // モデル
+  async function loadModel(){
+    return await faceLandmarksDetection.load(
+      faceLandmarksDetection.SupportedPackages.mediapipeFacemesh,
+      { maxFaces:1, shouldLoadIrisModel:true, detectionConfidence:0.7 }
+    );
+  }
+
+  // 幾何（簡略）
+  const IRIS_L=[468,469,470,471], IRIS_R=[472,473,474,475];
+  const LEFT={top:[159,158,385], bottom:[145,144,380], left:33, right:133};
+  const RIGHT={top:[386,387,160], bottom:[374,373,144], left:362, right:263};
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  function centroid(ps){ let x=0,y=0; for(const p of ps){x+=p.x;y+=p.y;} return {x:x/ps.length,y:y/ps.length}; }
+  function irisCenter(lm, ids){ return centroid(ids.map(i=>({x:lm[i].x,y:lm[i].y}))); }
+  function eyeAspectRatio(yt,yb, xt,xb, xr,xl){ const v=Math.abs(yb-yt), h=Math.abs(xr-xl)+1e-6; return v/h; }
+  function normEye(iris,left,right,top,bot){
+    const x=(iris.x-left.x)/((right.x-left.x)+1e-6);
+    const y=(iris.y-top.y)/((bot.y-top.y)+1e-6);
+    return {x:clamp(x,0,1), y:clamp(y,0,1)};
+  }
+
+  // アフィン
+  function transpose(M){const r=M.length,c=M[0].length,T=Array.from({length:c},()=>Array(r).fill(0));for(let i=0;i<r;i++)for(let j=0;j<c;j++)T[j][i]=M[i][j];return T;}
+  function mul(A,B){const r=A.length,k=A[0].length,c=B[0].length,R=Array.from({length:r},()=>Array(c).fill(0));for(let i=0;i<r;i++)for(let j=0;j<c;j++)for(let t=0;t<k;t++)R[i][j]+=A[i][t]*B[t][j];return R;}
+  function mulVec(A,v){const r=A.length,c=A[0].length,out=new Array(r).fill(0);for(let i=0;i<r;i++)for(let j=0;j<c;j++)out[i]+=A[i][j]*v[j];return out;}
+  function inv3(M){const a=M[0][0],b=M[0][1],c=M[0][2],d=M[1][0],e=M[1][1],f=M[1][2],g=M[2][0],h=M[2][1],i=M[2][2];const A=e*i-f*h,B=-(d*i-f*g),C=d*h-e*g,D=-(b*i-c*h),E=a*i-c*g,F=-(a*h-b*g),G=b*f-c*e,H=-(a*f-c*d),I=a*e-b*d;const det=a*A+b*B+c*C,inv=1/(det||1e-9);return[[A*inv,D*inv,G*inv],[B*inv,E*inv,H*inv],[C*inv,F*inv,I*inv]];}
+  function solveAffine(samples){
+    const n=samples.length, M=new Array(n), X=new Array(n), Y=new Array(n);
+    for(let i=0;i<n;i++){const s=samples[i]; M[i]=[s.gx,s.gy,1]; X[i]=s.x; Y[i]=s.y;}
+    const MT=transpose(M), MTM=mul(MT,M), MTMi=inv3(MTM), MTX=mulVec(MT,X), MTY=mulVec(MT,Y);
+    const axbx = mulVec(MTMi,MTX), ayby=mulVec(MTMi,MTY);
+    return {ax:axbx[0],bx:axbx[1],cx:axbx[2], ay:ayby[0],by:ayby[1],cy:ayby[2]};
+  }
+  function applyAffine(A,g){ return {x:A.ax*g.gx + A.bx*g.gy + A.cx, y:A.ay*g.gx + A.by*g.gy + A.cy}; }
+
+  // キャリブ
+  async function calibrate(){
+    calibData=[]; calibAffine=null;
+    const pts=[{x:.5,y:.5},{x:.15,y:.2},{x:.85,y:.2},{x:.15,y:.8},{x:.85,y:.8}];
+    for(const p of pts){ await showPoint(p); }
+    if (calibData.length>=3){ calibAffine=solveAffine(calibData); say('キャリブOK','ok'); }
+    else { say('キャリブにしっぱい。点をよく見て、近くをタップしてください。','warn'); }
+  }
+  function gazeSnap(){ return {gx:emaGaze.x, gy:emaGaze.y}; }
+  function showPoint(norm){
+    return new Promise(resolve=>{
+      const x=Math.round(norm.x*W), y=Math.round(norm.y*H);
+      calibPoint.style.left=x+'px'; calibPoint.style.top=y+'px'; calibPoint.style.display='block';
+      const handler=(ev)=>{
+        const dx=Math.abs(ev.clientX-x), dy=Math.abs(ev.clientY-y);
+        if (dx<64 && dy<64){
+          const g=gazeSnap();
+          calibData.push({gx:g.gx,gy:g.gy,x,y});
+          calibPoint.style.display='none';
+          view.removeEventListener('click', handler);
+          setTimeout(resolve,120);
+        }
+      };
+      view.addEventListener('click', handler);
+      say('点を見て、点の近くを軽くタップしてください。','muted');
+    });
+  }
+
+  // メイン
+  async function mainLoop(){
+    if (!running) return;
+    const preds = await model.estimateFaces({input:video, flipHorizontal:true, returnTensors:false, predictIrises:true});
+    if (preds && preds.length){
+      const lm=preds[0].scaledMesh;
+      const lI=irisCenter(lm, IRIS_L), rI=irisCenter(lm, IRIS_R);
+      const le_left=lm[LEFT.left], le_right=lm[LEFT.right];
+      const le_top=centroid(LEFT.top.map(i=>({x:lm[i].x,y:lm[i].y})));
+      const le_bot=centroid(LEFT.bottom.map(i=>({x:lm[i].x,y:lm[i].y})));
+      const re_left=lm[RIGHT.left], re_right=lm[RIGHT.right];
+      const re_top=centroid(RIGHT.top.map(i=>({x:lm[i].x,y:lm[i].y})));
+      const re_bot=centroid(RIGHT.bottom.map(i=>({x:lm[i].x,y:lm[i].y})));
+      const nL=normEye(lI,le_left,le_right,le_top,le_bot), nR=normEye(rI,re_left,re_right,re_top,re_bot);
+      const gx=(nL.x+nR.x)/2, gy=(nL.y+nR.y)/2;
+      emaGaze.x = emaGaze.x*(1-alpha) + gx*alpha;
+      emaGaze.y = emaGaze.y*(1-alpha) + gy*alpha;
+      let px=(1-emaGaze.x)*W, py=emaGaze.y*H;
+      if (calibAffine){ const p=applyAffine(calibAffine,{gx:emaGaze.x,gy:emaGaze.y}); px=clamp(p.x,0,W); py=clamp(p.y,0,H); }
+      cursor.style.left=px+'px'; cursor.style.top=py+'px';
+
+      // クリック
+      const leEAR=eyeAspectRatio(le_top.y,le_bot.y, le_top.x,le_bot.x, le_right.x,le_left.x);
+      const reEAR=eyeAspectRatio(re_top.y,re_bot.y, re_top.x,re_bot.x, re_right.x,re_left.x);
+      const now=performance.now();
+      const blink = (leEAR<0.18 && reEAR<0.18);
+      const lwink = (leEAR<0.16 && reEAR>=0.20);
+      const rwink = (reEAR<0.16 && leEAR>=0.20);
+      const tgt=document.elementFromPoint(px,py);
+
+      if (currentClickMode==='dwell'){
+        if (tgt && tgt.classList.contains('tgt')){
+          if (!dwellStart) dwellStart=now;
+          if (now-dwellStart>700){ fireClick(tgt,px,py); dwellStart=0; }
+        } else dwellStart=0;
+      } else if (currentClickMode==='dbl'){
+        if (blink){
+          if (now-lastBlinkTime<400){ blinkCount++; if (blinkCount>=2){ if (tgt) fireClick(tgt,px,py); blinkCount=0; } }
+          else { blinkCount=1; }
+          lastBlinkTime=now;
+        }
+      } else if (currentClickMode==='lwink' && lwink){ if (tgt) fireClick(tgt,px,py); }
+      else if (currentClickMode==='rwink' && rwink){ if (tgt) fireClick(tgt,px,py); }
+
+      say('顔を正面に向けてください。明るい場所がよいです。');
+    }else{
+      say('顔が見えません。前カメラに顔を向けてください。','warn');
+    }
+    rafId = requestAnimationFrame(mainLoop);
+  }
+
+  function fireClick(el,x,y){
+    // 視線クリック→見た目の反応
+    cursor.style.boxShadow='0 0 0 6px rgba(22,199,132,.35),0 0 22px rgba(22,199,132,.55)';
+    setTimeout(()=>cursor.style.boxShadow='0 0 0 2px rgba(58,163,255,.2),0 0 16px rgba(58,163,255,.4)',120);
+    // 実クリックを発火
+    el.dispatchEvent(new MouseEvent('click',{clientX:x,clientY:y,bubbles:true}));
+  }
+
+  // UI
+  btnStart.addEventListener('click', async ()=>{
+    runMiniTests();
+    if (!isSecure()){
+      say('このページは安全ではありません（https か localhost で開いてください）','bad');
+      return;
+    }
+    btnStart.disabled=true;
+    try{
+      say('カメラをひらきます。許可してください。','muted');
+      stream = await startCameraWithFallback();
+      video.srcObject=stream; preview.srcObject=stream;
+      if (ckPreview.checked) preview.style.display='block';
+      await video.play().catch(()=>{});
+      say('AIモデルをよみこみます…','muted');
+      model = await loadModel();
+      running=true;
+      btnStop.disabled=false;
+      btnCalib.disabled=true;
+      measureView();
+      // 5秒後にプレビュー確認
+      setTimeout(()=>{
+        const noFrame = (video.readyState < 2) || (video.videoWidth===0);
+        if (noFrame){ say('カメラ映像が見えません。ほかのカメラをえらんでください。','warn'); }
+      }, 5000);
+      await calibrate();
+      btnCalib.disabled=false;
+      rafId=requestAnimationFrame(mainLoop);
+      // カメラ一覧
+      deviceList = await listDevices();
+      camSel.innerHTML = '<option value="">自動</option>' + deviceList.map(d=>`<option value="${d.deviceId}">${d.label||'カメラ'}</option>`).join('');
+      say('準備OKです。', 'ok');
+    }catch(err){
+      console.error(err);
+      const msg = (err && err.name) ? err.name : '';
+      if (msg==='NotAllowedError' || msg==='SecurityError'){
+        say('カメラがブロックされています。「許可」にしてください。アドレス横の🔒から直せます。','bad');
+      }else if (msg==='NotFoundError' || msg==='OverconstrainedError'){
+        say('カメラが見つかりません。別のカメラをえらんでください。','bad');
+      }else if (msg==='NotReadableError'){
+        say('カメラが他のアプリで使われています。他のアプリをとじてください。','bad');
+      }else{
+        say('起動に失敗しました。HTTPS・権限・通信を確認してください。','bad');
+      }
+      btnStart.disabled=false;
+    }
+  });
+
+  btnStop.addEventListener('click', ()=>{
+    running=false;
+    cancelAnimationFrame(rafId);
+    if (stream){ stream.getTracks().forEach(t=>t.stop()); }
+    video.srcObject=null; preview.srcObject=null;
+    btnStop.disabled=true; btnStart.disabled=false; btnCalib.disabled=true;
+    say('とめました。');
+  });
+
+  btnCalib.addEventListener('click', async ()=>{
+    if (!running) return;
+    await calibrate();
+  });
+
+  clickModeSel.addEventListener('change', ()=>{ currentClickMode=clickModeSel.value; say('クリック方法をかえました。'); });
+  camSel.addEventListener('change', async ()=>{
+    if (!running) return;
+    const id = camSel.value || null;
+    try{
+      if (stream){ stream.getTracks().forEach(t=>t.stop()); }
+      stream = await startCamera(id);
+      video.srcObject = stream; preview.srcObject = stream;
+      if (ckPreview.checked) preview.style.display='block';
+      await video.play();
+      say('カメラを切りかえました。必要なら もういちど ならしてください。','ok');
+    }catch(e){
+      console.error(e);
+      say('このカメラは使えませんでした。ほかをえらんでください。','bad');
+    }
+  });
+
+  // 動作確認ボタン
+  for (const b of targets){
+    b.addEventListener('click', ()=>{
+      b.textContent='OK!'; b.style.background='rgba(22,199,132,.15)'; b.style.borderColor='#1e7';
+      setTimeout(()=>{ b.textContent=b.id.toUpperCase(); b.removeAttribute('style'); }, 700);
+    });
+  }
+})();
+</script>
+</body>
+</html>
